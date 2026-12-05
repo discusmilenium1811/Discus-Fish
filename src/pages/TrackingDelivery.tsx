@@ -113,15 +113,24 @@ function DeliveryCard({ delivery, locale }: { delivery: CustomerDelivery; locale
   const { t } = useTranslation()
   const { order, shipment, events } = delivery
   const status = shipment?.status ?? null
-  const progress = status ? PROGRESS[status] : 0
+  // A bank-transfer order is not confirmed until the money arrives, so none of
+  // the delivery steps is lit while it waits (or after the transfer failed).
+  const awaitingPayment = order.status === 'awaiting_payment'
+  const paymentFailed = order.status === 'failed'
+  const unpaid = awaitingPayment || paymentFailed
+  const progress = unpaid ? -1 : status ? PROGRESS[status] : 0
   const isException = status === 'exception'
   const isAccessPoint = status === 'access_point'
   const activeStep = status && !isException && !isAccessPoint
     ? STEPS.find((step) => step.status === status)
     : !status ? STEPS[0] : null
-  const stageExplanation = isAccessPoint
-    ? t('tracking.status.accessPointText')
-    : activeStep ? t(activeStep.text) : null
+  const stageExplanation = awaitingPayment
+    ? t('tracking.status.awaitingPaymentText')
+    : paymentFailed
+      ? t('tracking.status.paymentFailedText')
+      : isAccessPoint
+        ? t('tracking.status.accessPointText')
+        : activeStep ? t(activeStep.text) : null
   const trackingUrl = shipment?.tracking_url || (shipment?.tracking_number ? upsTrackingUrl(shipment.tracking_number) : null)
   const date = (value: string) => new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value))
 
@@ -133,8 +142,8 @@ function DeliveryCard({ delivery, locale }: { delivery: CustomerDelivery; locale
           <h2 className="mt-1 text-xl font-black text-white">#{order.order_number ?? order.id.slice(0, 8)}</h2>
           <p className="mt-1 text-xs text-slate-500">{t('tracking.placed')} {date(order.created_at)}</p>
         </div>
-        <div className={`rounded-full border px-4 py-2 text-xs font-extrabold ${isException ? 'border-amber-300/30 bg-amber-300/10 text-amber-200' : status === 'delivered' ? 'border-emerald-300/30 bg-emerald-300/10 text-emerald-200' : 'border-cyan-300/30 bg-cyan-300/10 text-cyan-200'}`}>
-          {isException ? t('tracking.status.exception') : isAccessPoint ? t('tracking.status.accessPoint') : status ? t(STEPS.find((step) => step.status === status)?.label ?? 'tracking.status.way') : t('tracking.status.processing')}
+        <div className={`rounded-full border px-4 py-2 text-xs font-extrabold ${paymentFailed ? 'border-rose-300/30 bg-rose-300/10 text-rose-200' : isException || awaitingPayment ? 'border-amber-300/30 bg-amber-300/10 text-amber-200' : status === 'delivered' ? 'border-emerald-300/30 bg-emerald-300/10 text-emerald-200' : 'border-cyan-300/30 bg-cyan-300/10 text-cyan-200'}`}>
+          {awaitingPayment ? t('tracking.status.awaitingPayment') : paymentFailed ? t('tracking.status.paymentFailed') : isException ? t('tracking.status.exception') : isAccessPoint ? t('tracking.status.accessPoint') : status ? t(STEPS.find((step) => step.status === status)?.label ?? 'tracking.status.way') : t('tracking.status.processing')}
         </div>
       </div>
 

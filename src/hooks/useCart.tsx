@@ -7,8 +7,20 @@ import {
   type ReactNode,
 } from 'react'
 import type { Product } from '../types'
+import { fetchCheckoutStatus } from '../lib/api'
 
 const STORAGE_KEY = 'discus-cart'
+// The Stripe Checkout session the cart was last sent to. A card payment comes
+// back to /checkout/success, which clears the cart. A bank-transfer buyer ends
+// on Stripe's instructions page instead, so on the next visit the cart asks
+// Stripe whether that checkout was completed and clears itself if so.
+const PENDING_CHECKOUT_KEY = 'discus-pending-checkout'
+
+/** Remember the checkout session the cart is about to be sent to. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function rememberPendingCheckout(sessionId: string) {
+  localStorage.setItem(PENDING_CHECKOUT_KEY, sessionId)
+}
 
 export interface CartItem {
   product: Product
@@ -45,6 +57,24 @@ export function CartProvider({ children }: { children: ReactNode }) {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(items))
   }, [items])
 
+  // Once per visit: settle the checkout the cart was last sent to. Complete
+  // (paid, or a bank transfer under way) empties the cart. Expired only
+  // forgets it. Open means the buyer came back without finishing, so the cart
+  // stays as it is.
+  useEffect(() => {
+    const sessionId = localStorage.getItem(PENDING_CHECKOUT_KEY)
+    if (!sessionId) return
+    let cancelled = false
+    void fetchCheckoutStatus(sessionId).then((result) => {
+      if (cancelled || !result || result.status === 'open') return
+      localStorage.removeItem(PENDING_CHECKOUT_KEY)
+      if (result.status === 'complete') setItems([])
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   const add = useCallback((product: Product) => {
     setItems((prev) => {
       const existing = prev.find((i) => i.product.id === product.id)
@@ -73,7 +103,10 @@ export function CartProvider({ children }: { children: ReactNode }) {
     setItems((prev) => prev.filter((i) => i.product.id !== id))
   }, [])
 
-  const clear = useCallback(() => setItems([]), [])
+  const clear = useCallback(() => {
+    localStorage.removeItem(PENDING_CHECKOUT_KEY)
+    setItems([])
+  }, [])
 
   const count = items.reduce((n, i) => n + i.quantity, 0)
   const totalCents = items.reduce(

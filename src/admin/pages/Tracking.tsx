@@ -64,6 +64,7 @@ interface OrderOpt {
   order_number: string | null
   ship_name: string | null
   email: string | null
+  status: string
 }
 
 export function Tracking() {
@@ -84,7 +85,7 @@ export function Tracking() {
           '*, orders(order_number, ship_name, email)',
           { col: 'updated_at', asc: false },
         ),
-        fetchAll<OrderOpt>('orders', 'id, order_number, ship_name, email', { col: 'created_at', asc: false }),
+        fetchAll<OrderOpt>('orders', 'id, order_number, ship_name, email, status', { col: 'created_at', asc: false }),
         fetchAll<TrackingEvent>('tracking_events', '*', { col: 'event_at', asc: false }),
       ])
       setRows(shipments)
@@ -127,9 +128,13 @@ export function Tracking() {
 
   // An order can only hold one shipment (enforced by a unique constraint on
   // shipments.order_id), and the customer page only ever shows one per order —
-  // so orders that already have a delivery must not be offered again.
+  // so orders that already have a delivery must not be offered again. Only paid
+  // orders can be shipped: a bank-transfer order waits as awaiting_payment
+  // until its money arrives.
   const unshippedOrders = orders.filter(
-    (order) => !rows.some((shipment) => shipment.order_id === order.id),
+    (order) =>
+      order.status === 'paid' &&
+      !rows.some((shipment) => shipment.order_id === order.id),
   )
 
   return (

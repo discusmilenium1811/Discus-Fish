@@ -29,58 +29,124 @@ const PACKAGING_TARE_GRAMS = 250
 //  customer (and on Checkout itself) keeps every invoice in English.
 //
 //  Stripe also prints a tax line only when the line items carry a tax rate.
-//  Catalog prices already include VAT (see src/lib/pricing.ts), so the rate is
-//  registered as *inclusive*: the totals do not change, but the invoice now
-//  shows "VAT (5% inclusive)" with the contained amount instead of leaving
-//  the customer to work it out.
+//  Catalog prices already include VAT (see src/lib/pricing.ts), so the rates
+//  are registered as *inclusive*: the totals do not change, but the invoice
+//  shows "VAT (5% inclusive)" / "VAT (19% inclusive)" with the contained
+//  amounts instead of leaving the customer to work them out.
 // ─────────────────────────────────────────────────────────────────────────
 
 const INVOICE_LOCALE = 'en'
-// Cyprus reduced rate for these goods (was 19% until the 2026 law change).
-// Keep in sync with VAT_RATE in src/lib/pricing.ts.
-const VAT_PERCENTAGE = 5
+// Each product's VAT rate comes from its category (categories.vat_percentage):
+// 5% reduced rate for fish food, 19% standard rate for water conditioners and
+// equipment. A product without a category takes the standard rate.
+// Keep in sync with STANDARD_VAT_PERCENT in src/lib/pricing.ts.
+const STANDARD_VAT_PERCENT = 19
 // The seller's own VAT number, printed under the company address on every
 // invoice. Keep in sync with COMPANY.vatNumber in src/i18n/legal.ts — an edge
 // function cannot import from the client bundle. It ends in the LETTER "O".
 const COMPANY_VAT_NUMBER = 'CY60329173O'
+// Country of the virtual IBAN Stripe gives bank-transfer buyers (DE, FR, IE or
+// NL). Any of them is a normal SEPA transfer for a Cyprus bank customer. The
+// money is paid out to the company's Bank of Cyprus account with the usual
+// Stripe payouts.
+const BANK_TRANSFER_COUNTRY = Deno.env.get('BANK_TRANSFER_COUNTRY') ?? 'IE'
 
-let cachedVatTaxRateId: string | null = null
+const vatTaxRateIds = new Map<number, string>()
 let cachedAccountTaxId: string | null = null
 
-/** The Cyprus VAT-inclusive rate, looked up once and then reused. */
-async function getVatTaxRateId(): Promise<string | null> {
-  if (cachedVatTaxRateId) return cachedVatTaxRateId
-  const configured = Deno.env.get('STRIPE_VAT_TAX_RATE_ID')
-  if (configured) {
-    cachedVatTaxRateId = configured
-    return cachedVatTaxRateId
-  }
+/** The Cyprus VAT-inclusive Stripe tax rate for a percentage, looked up once and then reused. */
+async function getVatTaxRateId(percent: number): Promise<string | null> {
+  const cached = vatTaxRateIds.get(percent)
+  if (cached) return cached
   try {
-    // Tax rates are immutable in Stripe, so a rate change means a new record:
+    // Tax rates are immutable in Stripe, so each percentage is its own record:
     // match on the exact percentage rather than on a fixed id.
     const existing = await stripe.taxRates.list({ active: true, inclusive: true, limit: 100 })
     const match = existing.data.find(
-      (r) => Number(r.percentage) === VAT_PERCENTAGE && r.country === 'CY',
+      (r) => Number(r.percentage) === percent && r.country === 'CY',
     )
-    cachedVatTaxRateId =
+    const id =
       match?.id ??
       (
         await stripe.taxRates.create({
           display_name: 'VAT',
-          description: 'Cyprus VAT',
+          description: `Cyprus VAT ${percent}%`,
           jurisdiction: 'Cyprus',
           country: 'CY',
-          percentage: VAT_PERCENTAGE,
+          percentage: percent,
           inclusive: true,
           tax_type: 'vat',
         })
       ).id
-    return cachedVatTaxRateId
+    vatTaxRateIds.set(percent, id)
+    return id
   } catch (err) {
     // Never block a sale on this: worst case the invoice loses its VAT line.
-    console.error('[checkout] VAT tax rate unavailable:', err)
+    console.error('[checkout] VAT tax rate unavailable:', percent, err)
     return null
   }
+}
+
+/** An amount (VAT-inclusive, in cents) and the VAT rate inside it. */
+interface VatLine {
+  amountCents: number
+  vatPercent: number
+}
+
+/**
+ * Split the delivery charge between the VAT rates of the goods, in proportion
+ * to the goods' value at each rate (delivery takes the rate of what it carries).
+ * The last part takes the rounding remainder. Mirrors splitShippingByVat in
+ * src/lib/pricing.ts, so the cart shows the same VAT that is charged here.
+ */
+function splitShippingByVat(goods: VatLine[], shippingCents: number): VatLine[] {
+  if (shippingCents <= 0) return []
+  const byRate = new Map<number, number>()
+  for (const line of goods) {
+    byRate.set(line.vatPercent, (byRate.get(line.vatPercent) ?? 0) + line.amountCents)
+  }
+  const rates = [...byRate.keys()].sort((a, b) => a - b)
+  const goodsTotal = [...byRate.values()].reduce((sum, v) => sum + v, 0)
+  if (rates.length === 0 || goodsTotal <= 0) {
+    return [{ amountCents: shippingCents, vatPercent: STANDARD_VAT_PERCENT }]
+  }
+  let left = shippingCents
+  return rates
+    .map((rate, i) => {
+      const part =
+        i === rates.length - 1
+          ? left
+          : Math.round((shippingCents * (byRate.get(rate) ?? 0)) / goodsTotal)
+      left -= part
+      return { amountCents: part, vatPercent: rate }
+    })
+    .filter((part) => part.amountCents > 0)
+}
+
+/**
+ * VAT contained in VAT-inclusive lines after a discount spread over them by
+ * value (as Stripe spreads an amount-off coupon). Mirrors includedVatCents in
+ * src/lib/pricing.ts. The invoice's own figures come from Stripe.
+ */
+function includedVatCents(lines: VatLine[], discountCents: number): number {
+  const gross = lines.reduce((sum, l) => sum + l.amountCents, 0)
+  if (gross <= 0) return 0
+  const kept = Math.max(0, gross - discountCents) / gross
+  return Math.round(
+    lines.reduce(
+      (sum, l) => sum + (l.amountCents * kept * l.vatPercent) / (100 + l.vatPercent),
+      0,
+    ),
+  )
+}
+
+/** A product's VAT rate from its embedded category (standard rate without one). */
+function productVatPercent(categories: unknown): number {
+  const category = (Array.isArray(categories) ? categories[0] : categories) as
+    | { vat_percentage: number | string | null }
+    | null
+    | undefined
+  return category?.vat_percentage != null ? Number(category.vat_percentage) : STANDARD_VAT_PERCENT
 }
 
 /**
@@ -362,6 +428,23 @@ Deno.serve(async (req) => {
 
     const body = await req.json()
 
+    // Where a checkout the browser started has got to. A bank-transfer buyer
+    // ends on Stripe's instructions page, not on /checkout/success, so the
+    // storefront asks this on its next visit to know whether to empty the cart.
+    // Returns only the two statuses: nothing about the buyer or the order.
+    if (body?.action === 'session-status') {
+      const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+      if (!/^cs_(live|test)_[A-Za-z0-9]{10,200}$/.test(sessionId)) {
+        return json({ error: 'Invalid session id' }, 400)
+      }
+      try {
+        const s = await stripe.checkout.sessions.retrieve(sessionId)
+        return json({ status: s.status, paymentStatus: s.payment_status })
+      } catch {
+        return json({ error: 'Session not found' }, 404)
+      }
+    }
+
     // Lightweight endpoint used by the cart to preview a coupon before paying.
     if (body?.action === 'validate-coupon') {
       const result = await evaluateCoupon(
@@ -425,7 +508,7 @@ Deno.serve(async (req) => {
       .map((id) => id.slice(5))
       .filter((slug) => /^[a-z0-9-]+$/.test(slug))
     const productColumns =
-      'id, slug, name, price_cents, business_price_cents, currency, is_active, is_coming_soon, stock, track_inventory, weight_grams'
+      'id, slug, name, price_cents, business_price_cents, currency, is_active, is_coming_soon, stock, track_inventory, weight_grams, categories(vat_percentage)'
     const [uuidProducts, slugProducts] = await Promise.all([
       uuidIds.length
         ? supabase.from('products').select(productColumns).in('id', uuidIds)
@@ -443,24 +526,16 @@ Deno.serve(async (req) => {
       byId.set(product.id, product)
       byId.set(`home-${product.slug}`, product)
     }
-    // Every line (goods and delivery alike) carries the inclusive VAT rate so
-    // Stripe breaks the tax out on the invoice instead of hiding it in the total.
-    // The account tax id puts our own VAT number on the invoice; both are
-    // registered once in Stripe, so fetch them together.
-    const [vatTaxRateId, accountTaxId] = await Promise.all([
-      getVatTaxRateId(),
-      getAccountTaxId(),
-    ])
-    const taxRates = vatTaxRateId ? { tax_rates: [vatTaxRateId] } : {}
-
-    const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = []
+    // Validated cart lines. The Stripe line items are built once delivery is
+    // known, because delivery VAT depends on the mix of rates in the cart.
+    const cartLines: Array<{ id: string; name: string; qty: number; unitPrice: number; vatPercent: number }> = []
     let subtotalCents = 0
     let netGrams = 0
     let currency = 'eur'
 
     for (const item of items) {
       const p = byId.get(item.productId) as
-        | { id: string; name: string; price_cents: number; business_price_cents: number | null; currency: string; is_active: boolean; is_coming_soon: boolean; stock: number | null; track_inventory: boolean; weight_grams: number | null }
+        | { id: string; name: string; price_cents: number; business_price_cents: number | null; currency: string; is_active: boolean; is_coming_soon: boolean; stock: number | null; track_inventory: boolean; weight_grams: number | null; categories: unknown }
         | undefined
       // Only sell products that are active and not still "coming soon".
       if (!p || !p.is_active || p.is_coming_soon) {
@@ -482,17 +557,12 @@ Deno.serve(async (req) => {
       currency = p.currency ?? 'eur'
       subtotalCents += unitPrice * qty
       netGrams += (p.weight_grams ?? 0) * qty
-      lineItems.push({
-        price_data: {
-          currency,
-          unit_amount: unitPrice,
-          // The webhook rebuilds the order lines from these line items:
-          // product_id says which product, unit_amount the price charged
-          // (wholesale or retail). There is no cart list in the session metadata.
-          product_data: { name: p.name, metadata: { product_id: p.id } },
-        },
-        quantity: qty,
-        ...taxRates,
+      cartLines.push({
+        id: p.id,
+        name: p.name,
+        qty,
+        unitPrice,
+        vatPercent: productVatPercent(p.categories),
       })
     }
 
@@ -543,15 +613,56 @@ Deno.serve(async (req) => {
     }
 
     const shippingCents = shippingResult.cents
-    if (shippingCents > 0) {
+    const goodsVat: VatLine[] = cartLines.map((l) => ({
+      amountCents: l.unitPrice * l.qty,
+      vatPercent: l.vatPercent,
+    }))
+    // Delivery follows the VAT rate of the goods. A cart mixing 5% and 19%
+    // goods gets one delivery line per rate, split by the goods' value.
+    const shippingParts = splitShippingByVat(goodsVat, shippingCents)
+
+    // Every line (goods and delivery alike) carries its inclusive VAT rate so
+    // Stripe breaks the tax out per rate on the invoice instead of hiding it in
+    // the total. The account tax id puts our own VAT number on the invoice; all
+    // are registered once in Stripe, so fetch them together.
+    const percents = [...new Set([...goodsVat, ...shippingParts].map((l) => l.vatPercent))]
+    const [taxRateIds, accountTaxId] = await Promise.all([
+      Promise.all(percents.map(async (pct) => [pct, await getVatTaxRateId(pct)] as const)).then(
+        (entries) => new Map(entries),
+      ),
+      getAccountTaxId(),
+    ])
+    const taxRatesFor = (pct: number) => {
+      const id = taxRateIds.get(pct)
+      return id ? { tax_rates: [id] } : {}
+    }
+
+    const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = cartLines.map((l) => ({
+      price_data: {
+        currency,
+        unit_amount: l.unitPrice,
+        // The webhook rebuilds the order lines from these line items:
+        // product_id says which product, unit_amount the price charged
+        // (wholesale or retail). There is no cart list in the session metadata.
+        product_data: { name: l.name, metadata: { product_id: l.id } },
+      },
+      quantity: l.qty,
+      ...taxRatesFor(l.vatPercent),
+    }))
+    for (const part of shippingParts) {
       lineItems.push({
         price_data: {
           currency,
-          unit_amount: shippingCents,
-          product_data: { name: `Delivery — ${shippingResult.name}` },
+          unit_amount: part.amountCents,
+          product_data: {
+            name:
+              shippingParts.length > 1
+                ? `Delivery — ${shippingResult.name} (${part.vatPercent}% VAT share)`
+                : `Delivery — ${shippingResult.name}`,
+          },
         },
         quantity: 1,
-        ...taxRates,
+        ...taxRatesFor(part.vatPercent),
       })
     }
 
@@ -577,8 +688,9 @@ Deno.serve(async (req) => {
     }
 
     const totalCents = Math.max(0, subtotalCents - discountCents) + shippingCents
-    // VAT is included in the prices; this is the portion contained in the total.
-    const vatCents = Math.round(totalCents - totalCents / (1 + VAT_PERCENTAGE / 100))
+    // VAT is included in the prices; this is the portion contained in the total,
+    // per rate (goods and their share of delivery), after the coupon.
+    const vatCents = includedVatCents([...goodsVat, ...shippingParts], discountCents)
 
     // Send the buyer back to the storefront that started checkout: local dev
     // returns to localhost, production returns to the live site. Unknown origins
@@ -629,7 +741,7 @@ Deno.serve(async (req) => {
       'discusmilenium@outlook.com',
     ].join('\n')
 
-    const session = await stripe.checkout.sessions.create({
+    const params: Stripe.Checkout.SessionCreateParams = {
       mode: 'payment',
       line_items: lineItems,
       ...(discounts.length ? { discounts } : {}),
@@ -676,7 +788,42 @@ Deno.serve(async (req) => {
         },
       },
       metadata,
-    })
+      // EU bank transfer. Stripe offers it next to card once "Bank transfers"
+      // is on in Dashboard > Settings > Payment methods, and only when the
+      // session has a customer. The customer gets their own virtual IBAN and a
+      // reference, and the webhook saves the order as awaiting_payment until
+      // the money arrives.
+      ...(customerId
+        ? {
+            payment_method_options: {
+              customer_balance: {
+                funding_type: 'bank_transfer',
+                bank_transfer: {
+                  type: 'eu_bank_transfer',
+                  eu_bank_transfer: { country: BANK_TRANSFER_COUNTRY },
+                },
+              },
+            },
+          }
+        : {}),
+    }
+
+    let session: Stripe.Checkout.Session
+    try {
+      session = await stripe.checkout.sessions.create(params)
+    } catch (err) {
+      // Card payments must never depend on the bank-transfer setup. If Stripe
+      // rejects those options (for example bank transfers are off in the
+      // Dashboard), open the session again without them.
+      const e = err as { type?: string; param?: string; message?: string }
+      const aboutBankTransfer = /customer_balance|bank_transfer/.test(`${e.param ?? ''} ${e.message ?? ''}`)
+      if (!params.payment_method_options || e.type !== 'StripeInvalidRequestError' || !aboutBankTransfer) {
+        throw err
+      }
+      console.error('[checkout] bank transfer options rejected, opening card-only session:', e.message)
+      delete params.payment_method_options
+      session = await stripe.checkout.sessions.create(params)
+    }
 
     return json({ id: session.id, url: session.url })
   } catch (err) {

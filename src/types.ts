@@ -14,4 +14,6 @@ export interface Product {
   isComingSoon?: boolean
   categoryName?: string | null
   categorySlug?: string | null
+  /** VAT rate (%) inside the VAT-inclusive price, from the product's category. */
+  vatPercent?: number | null
 }

@@ -27,7 +27,7 @@ export async function fetchProducts(businessApproved = false): Promise<Product[]
   const { data, error } = await supabase
     .from('products')
     .select(
-      'id, slug, name, description, details, price_cents, currency, image_url, weight_grams, stock, is_active, is_coming_soon, created_at, categories(name, slug)',
+      'id, slug, name, description, details, price_cents, currency, image_url, weight_grams, stock, is_active, is_coming_soon, created_at, categories(name, slug, vat_percentage)',
     )
     .eq('is_active', true)
     .order('created_at', { ascending: false })
@@ -37,7 +37,7 @@ export async function fetchProducts(businessApproved = false): Promise<Product[]
   // Map Postgres snake_case columns to the front-end Product shape.
   const products = (data ?? []).map((p) => {
     const category = (Array.isArray(p.categories) ? p.categories[0] : p.categories) as
-      | { name: string; slug: string }
+      | { name: string; slug: string; vat_percentage: number | string | null }
       | null
       | undefined
     return {
@@ -55,6 +55,7 @@ export async function fetchProducts(businessApproved = false): Promise<Product[]
       isComingSoon: p.is_coming_soon,
       categoryName: category?.name ?? null,
       categorySlug: category?.slug ?? null,
+      vatPercent: category?.vat_percentage != null ? Number(category.vat_percentage) : null,
     }
   })
 
@@ -151,6 +152,26 @@ export async function createCheckout(
   })
   if (!res.ok) throw new Error(`Checkout failed (${res.status})`)
   return res.json()
+}
+
+/**
+ * Where a Stripe Checkout session stands: `status` is open | complete | expired.
+ * A session is complete once the buyer finished Checkout, including a bank
+ * transfer that has not arrived yet. Returns null when it cannot be checked.
+ */
+export async function fetchCheckoutStatus(
+  sessionId: string,
+): Promise<{ status: 'open' | 'complete' | 'expired'; paymentStatus: string } | null> {
+  try {
+    const res = await fetch(CHECKOUT_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'session-status', sessionId }),
+    })
+    return res.ok ? await res.json() : null
+  } catch {
+    return null
+  }
 }
 
 export interface CouponResult {

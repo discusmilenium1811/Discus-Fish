@@ -33,6 +33,8 @@ interface Category {
   image_url: string | null
   sort_order: number
   is_active: boolean
+  /** VAT rate (%) inside this category's VAT-inclusive prices. */
+  vat_percentage: number
 }
 
 const slugify = (s: string) =>
@@ -89,6 +91,7 @@ export function Categories() {
             <tr>
               <th className={thCls}>Category</th>
               <th className={thCls}>Slug</th>
+              <th className={thCls}>VAT</th>
               <th className={thCls}>Order</th>
               <th className={thCls}>Status</th>
               <th className={`${thCls} text-right`}>Actions</th>
@@ -96,9 +99,9 @@ export function Categories() {
           </thead>
           <tbody className={tbodyCls}>
             {loading ? (
-              <TableState colSpan={5} text="Loading…" />
+              <TableState colSpan={6} text="Loading…" />
             ) : rows.length === 0 ? (
-              <TableState colSpan={5} text="No categories yet." />
+              <TableState colSpan={6} text="No categories yet." />
             ) : (
               rows.map((c) => (
                 <tr key={c.id} className={trCls}>
@@ -115,6 +118,7 @@ export function Categories() {
                     </div>
                   </td>
                   <td className="px-4 py-3 text-slate-400">{c.slug}</td>
+                  <td className="px-4 py-3 text-slate-300">{Number(c.vat_percentage)}%</td>
                   <td className="px-4 py-3 text-slate-300">{c.sort_order}</td>
                   <td className="px-4 py-3">
                     {c.is_active ? <Pill tone="green">Active</Pill> : <Pill tone="slate">Hidden</Pill>}
@@ -165,6 +169,9 @@ function CategoryForm({
   const [slugTouched, setSlugTouched] = useState(!!row)
   const [description, setDescription] = useState(row?.description ?? '')
   const [sortOrder, setSortOrder] = useState(String(row?.sort_order ?? 0))
+  // New categories start at the 19% standard rate (the database default);
+  // fish food categories use the 5% reduced rate.
+  const [vatPercent, setVatPercent] = useState(String(row ? Number(row.vat_percentage) : 19))
   const [isActive, setIsActive] = useState(row?.is_active ?? true)
   const [imageUrl, setImageUrl] = useState(row?.image_url ?? '')
   const [uploading, setUploading] = useState(false)
@@ -188,10 +195,15 @@ function CategoryForm({
   async function submit(e: React.FormEvent) {
     e.preventDefault()
     if (!name.trim()) return setError('Name is required.')
+    const vat = Number(vatPercent)
+    if (vatPercent.trim() === '' || !Number.isFinite(vat) || vat < 0 || vat >= 100) {
+      return setError('VAT must be a percentage from 0 to 99.')
+    }
     const payload = {
       name: name.trim(),
       slug: effSlug || slugify(name),
       description: description.trim(),
+      vat_percentage: vat,
       sort_order: parseInt(sortOrder, 10) || 0,
       is_active: isActive,
       image_url: imageUrl || null,
@@ -261,6 +273,21 @@ function CategoryForm({
             />
           </Field>
         </div>
+        <Field label="VAT % (included in prices)">
+          <input
+            className={fieldCls}
+            type="number"
+            min={0}
+            max={99}
+            step="0.01"
+            value={vatPercent}
+            onChange={(e) => setVatPercent(e.target.value)}
+          />
+          <p className="mt-1 text-xs text-slate-500">
+            Cyprus: 5% for fish food, 19% standard rate. Prices stay as they are; this sets how much of
+            each price is VAT in the cart, at checkout and on the Stripe invoice.
+          </p>
+        </Field>
         <Field label="Description">
           <textarea
             className={fieldCls}

@@ -83,6 +83,7 @@ export function StorefrontLayout() {
         onSetQuantity={cart.setQuantity}
         onRemove={cart.remove}
         onClear={cart.clear}
+        products={products}
       />
       <LanguageDrawer open={languageOpen} onClose={() => setLanguageOpen(false)} />
       <AccountDrawer

@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { CartItem } from '../hooks/useCart'
+import { rememberPendingCheckout, type CartItem } from '../hooks/useCart'
 import { formatPrice, formatWeight } from '../lib/format'
 import {
   createCheckout,
   validateCoupon,
   type CheckoutCustomer,
 } from '../lib/api'
-import { computeBreakdown } from '../lib/pricing'
+import { computeBreakdown, STANDARD_VAT_PERCENT } from '../lib/pricing'
+import type { Product } from '../types'
 import { useAuth } from '../auth/AuthContext'
 import { useTranslation } from '../i18n/LanguageContext'
 import {
@@ -46,6 +47,8 @@ interface CartDrawerProps {
   onSetQuantity: (id: string, quantity: number) => void
   onRemove: (id: string) => void
   onClear: () => void
+  /** The live catalog: the source of each product's current VAT rate. */
+  products: Product[]
 }
 
 type Step = 'cart' | 'details'
@@ -86,6 +89,7 @@ export function CartDrawer({
   onSetQuantity,
   onRemove,
   onClear,
+  products,
 }: CartDrawerProps) {
   const { t, lang } = useTranslation()
   const { user, profile } = useAuth()
@@ -223,8 +227,20 @@ export function CartDrawer({
   const isOfficePickup = selectedMethod?.is_office_pickup ?? false
   const pickupOffice = AKIS_OFFICES.find((office) => office.id === form.pickupOfficeId) ?? null
 
+  // Each line's VAT rate comes from the live catalog, because the cart keeps
+  // the product as it was when added (a cart saved before category VAT rates
+  // existed carries none). The checkout function prices VAT the same way.
+  const vatLines = useMemo(() => {
+    const liveVat = new Map(products.map((p) => [p.id, p.vatPercent]))
+    return items.map((item) => ({
+      amountCents: item.product.priceCents * item.quantity,
+      vatPercent:
+        liveVat.get(item.product.id) ?? item.product.vatPercent ?? STANDARD_VAT_PERCENT,
+    }))
+  }, [items, products])
+
   const breakdown = computeBreakdown(
-    subtotalCents,
+    vatLines,
     coupon?.discountCents ?? 0,
     shippingCents,
   )
@@ -363,10 +379,11 @@ export function CartDrawer({
         customer.email = form.email.trim() || undefined
       }
 
-      const { url } = await createCheckout(
+      const { id, url } = await createCheckout(
         items.map((i) => ({ productId: i.product.id, quantity: i.quantity })),
         customer,
       )
+      rememberPendingCheckout(id)
       window.location.href = url
     } catch {
       setError(t('cart.error'))
@@ -759,7 +776,11 @@ export function CartDrawer({
                   <Row label={`⚖ ${t('cart.totalWeight')}`} value={formatWeight(netGrams)} />
                 )}
                 <Row
-                  label={t('cart.vatIncluded')}
+                  label={
+                    breakdown.vatPercents.length
+                      ? `${t('cart.vatIncluded')} (${breakdown.vatPercents.map((p) => `${p}%`).join(' + ')})`
+                      : t('cart.vatIncluded')
+                  }
                   value={formatPrice(breakdown.vatCents, 'eur')}
                 />
                 {breakdown.discountCents > 0 && (

@@ -22,6 +22,8 @@ Deno.serve(async (req) => {
 
   try {
     if (event.type === 'checkout.session.completed') {
+      // A card payment is paid by now. A bank transfer is not: its order is
+      // saved as awaiting_payment until the money arrives (next branch).
       const session = event.data.object as Stripe.Checkout.Session
       try {
         await recordOrder(session)
@@ -30,6 +32,16 @@ Deno.serve(async (req) => {
         // invoice copy must not depend on it. Never throws (see mirrorInvoice).
         await mirrorSessionInvoice(session)
       }
+    } else if (event.type === 'checkout.session.async_payment_succeeded') {
+      // The customer's bank transfer arrived, usually 1-2 working days later.
+      const session = event.data.object as Stripe.Checkout.Session
+      try {
+        await confirmPayment(session)
+      } finally {
+        await mirrorSessionInvoice(session)
+      }
+    } else if (event.type === 'checkout.session.async_payment_failed') {
+      await markPaymentFailed(event.data.object as Stripe.Checkout.Session)
     } else if (event.type === 'invoice.paid' || event.type === 'invoice.finalized') {
       // Safety net: fills in the PDF/number if the invoice was not yet finalized
       // when the checkout session completed. Enable these events on the endpoint
@@ -99,8 +111,16 @@ function readFields(
   try { return metadata[prefix] ? JSON.parse(metadata[prefix]) : null } catch { return null }
 }
 
-async function recordOrder(session: Stripe.Checkout.Session) {
+/**
+ * Save the order for a completed checkout session. A session paid by card is
+ * saved as paid and the sale is counted at once. One awaiting a bank transfer
+ * (payment_status 'unpaid') is saved as awaiting_payment, and confirmPayment
+ * counts the sale when the money arrives. Returns 'duplicate' when an earlier
+ * delivery already saved this session.
+ */
+async function recordOrder(session: Stripe.Checkout.Session): Promise<'inserted' | 'duplicate'> {
   const supabase = adminDb()
+  const paid = session.payment_status !== 'unpaid'
 
   // The cart comes from what Stripe charged, not from metadata, so it has no
   // size limit. Only sessions created before line items carried product_id
@@ -144,7 +164,7 @@ async function recordOrder(session: Stripe.Checkout.Session) {
   const { data: products } = ids.length
     ? await supabase
         .from('products')
-        .select('id, name, price_cents, stock, track_inventory')
+        .select('id, name, price_cents')
         .in('id', ids)
     : { data: [] }
 
@@ -161,7 +181,7 @@ async function recordOrder(session: Stripe.Checkout.Session) {
       email: session.customer_details?.email ?? null,
       amount_total_cents: session.amount_total ?? 0,
       currency: session.currency ?? 'eur',
-      status: 'paid',
+      status: paid ? 'paid' : 'awaiting_payment',
       user_id: userId,
       // Order totals (server-computed in the checkout function).
       subtotal_cents: amounts?.subtotal ?? null,
@@ -196,7 +216,7 @@ async function recordOrder(session: Stripe.Checkout.Session) {
   if (error) {
     // Stripe retries webhook events. A unique violation means this checkout was
     // already saved by an earlier delivery, so there is nothing more to do.
-    if (error.code === '23505') return
+    if (error.code === '23505') return 'duplicate'
     throw error
   }
 
@@ -236,20 +256,106 @@ async function recordOrder(session: Stripe.Checkout.Session) {
     }
   }
 
-  // Decrement inventory for tracked products and log the sale movement. This
-  // runs only on a fresh order insert (duplicate webhook retries return early
-  // above), so stock is never double-counted. Best-effort: never block the order.
-  for (const c of cart) {
-    const p = byId.get(c.id) as
-      | { id: string; stock: number | null; track_inventory: boolean }
-      | undefined
+  // A paid order is a sale now. One awaiting a bank transfer holds no stock:
+  // confirmPayment counts it when the money arrives.
+  if (paid) {
+    await countSale(
+      supabase,
+      cart.map((c) => ({ productId: c.id, quantity: c.q })),
+      couponCode,
+    )
+  }
+  return 'inserted'
+}
+
+/**
+ * A bank transfer arrived: flip the order from awaiting_payment to paid and
+ * count the sale. The flip is conditional on the old status, so a redelivered
+ * or concurrent event finds nothing to flip and the sale is counted once.
+ */
+async function confirmPayment(session: Stripe.Checkout.Session) {
+  const supabase = adminDb()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const { data: flipped, error } = await supabase
+      .from('orders')
+      .update({ status: 'paid' })
+      .eq('stripe_session_id', session.id)
+      .eq('status', 'awaiting_payment')
+      .select('id')
+    if (error) throw error
+    if (flipped?.length) {
+      const { data: items, error: itemsError } = await supabase
+        .from('order_items')
+        .select('product_id, quantity')
+        .eq('order_id', (flipped[0] as { id: string }).id)
+      if (itemsError) {
+        // The order is already marked paid, so a redelivery would not get here
+        // again. Log loudly: stock for this order must be adjusted by hand.
+        console.error('[stripe-webhook] paid order has unreadable items, stock NOT updated:', session.id, itemsError)
+        return
+      }
+      await countSale(
+        supabase,
+        (items ?? []).map((i) => ({ productId: i.product_id as string, quantity: i.quantity as number })),
+        session.metadata?.coupon ?? null,
+      )
+      return
+    }
+
+    const { data: existing } = await supabase
+      .from('orders')
+      .select('id')
+      .eq('stripe_session_id', session.id)
+      .maybeSingle()
+    // Already paid (a redelivery) or marked failed: nothing to do.
+    if (existing) return
+    // The order was never saved (its checkout.session.completed failed or has
+    // not arrived yet). This session is paid, so recordOrder saves it as paid
+    // and counts the sale. 'duplicate' means checkout.session.completed saved
+    // it as awaiting_payment in the meantime: go round once more to flip it.
+    if ((await recordOrder(session)) === 'inserted') return
+  }
+}
+
+/** The bank transfer did not arrive. Nothing was taken from stock, so only the status changes. */
+async function markPaymentFailed(session: Stripe.Checkout.Session) {
+  const { error } = await adminDb()
+    .from('orders')
+    .update({ status: 'failed' })
+    .eq('stripe_session_id', session.id)
+    .eq('status', 'awaiting_payment')
+  if (error) throw error
+}
+
+/**
+ * Count a sale: take the products out of stock, log each movement, and count
+ * the coupon redemption. Runs once per order, from recordOrder for a card
+ * payment or from confirmPayment for a bank transfer. Best-effort: a failure
+ * here is logged and never undoes the order.
+ */
+async function countSale(
+  supabase: ReturnType<typeof adminDb>,
+  lines: Array<{ productId: string; quantity: number }>,
+  couponCode: string | null,
+) {
+  const ids = lines.map((l) => l.productId)
+  const { data: products } = ids.length
+    ? await supabase.from('products').select('id, stock, track_inventory').in('id', ids)
+    : { data: [] }
+  const byId = new Map(
+    ((products ?? []) as Array<{ id: string; stock: number | null; track_inventory: boolean }>)
+      .map((p) => [p.id, p]),
+  )
+
+  for (const line of lines) {
+    const p = byId.get(line.productId)
     if (!p || !p.track_inventory || p.stock == null) continue
-    const next = Math.max(0, p.stock - c.q)
+    const next = Math.max(0, p.stock - line.quantity)
     try {
       await supabase.from('products').update({ stock: next }).eq('id', p.id)
       await supabase.from('stock_movements').insert({
         product_id: p.id,
-        change: -c.q,
+        change: -line.quantity,
         reason: 'sale',
         created_by: null,
       })
@@ -258,7 +364,6 @@ async function recordOrder(session: Stripe.Checkout.Session) {
     }
   }
 
-  // Best-effort: count the coupon redemption. Never let this break order recording.
   if (couponCode) {
     try {
       const { data: c } = await supabase
