@@ -46,6 +46,37 @@ Deno.serve(async (req) => {
   })
 })
 
+/**
+ * Unit prices actually charged in the checkout session, read from its line
+ * items. Keyed by the product_id the checkout function puts on each product,
+ * and by name for sessions created before that was added. Best-effort: on any
+ * Stripe error both maps are empty and the caller falls back to retail.
+ */
+async function chargedUnitPrices(sessionId: string) {
+  const byId = new Map<string, number>()
+  const byName = new Map<string, number>()
+  try {
+    const items = await stripe.checkout.sessions.listLineItems(sessionId, {
+      limit: 100,
+      expand: ['data.price.product'],
+    })
+    for (const li of items.data) {
+      const amount = li.price?.unit_amount
+      if (amount == null) continue
+      const product = li.price?.product
+      const productId =
+        product && typeof product === 'object' && !product.deleted
+          ? product.metadata?.product_id
+          : undefined
+      if (productId) byId.set(productId, amount)
+      if (li.description) byName.set(li.description, amount)
+    }
+  } catch (err) {
+    console.error('[stripe-webhook] line items lookup failed:', sessionId, err)
+  }
+  return { byId, byName }
+}
+
 async function recordOrder(session: Stripe.Checkout.Session) {
   const supabase = adminDb()
 
@@ -95,6 +126,7 @@ async function recordOrder(session: Stripe.Checkout.Session) {
     : { data: [] }
 
   const byId = new Map((products ?? []).map((p) => [p.id, p]))
+  const charged = await chargedUnitPrices(session.id)
 
   const { data: order, error } = await supabase
     .from('orders')
@@ -154,7 +186,9 @@ async function recordOrder(session: Stripe.Checkout.Session) {
         order_id: order.id,
         product_id: p.id,
         name: p.name,
-        unit_price_cents: p.price_cents,
+        // The price Stripe charged (wholesale for approved business accounts).
+        // Retail is only a fallback when the line could not be read from Stripe.
+        unit_price_cents: charged.byId.get(p.id) ?? charged.byName.get(p.name) ?? p.price_cents,
         quantity: c.q,
       }
     })

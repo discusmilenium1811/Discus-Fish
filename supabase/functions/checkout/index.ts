@@ -463,7 +463,9 @@ Deno.serve(async (req) => {
         price_data: {
           currency,
           unit_amount: unitPrice,
-          product_data: { name: p.name },
+          // product_id lets the webhook record the price actually charged
+          // (wholesale or retail) on the order line.
+          product_data: { name: p.name, metadata: { product_id: p.id } },
         },
         quantity: qty,
         ...taxRates,
