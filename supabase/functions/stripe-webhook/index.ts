@@ -38,7 +38,11 @@ Deno.serve(async (req) => {
     }
   } catch (err) {
     console.error(`[stripe-webhook] ${event.type} error:`, err)
-    // Stripe retries the event, so a transient failure can recover on redelivery.
+    // A non-2xx answer makes Stripe redeliver the event, so a transient failure
+    // (Stripe or the database unreachable) recovers instead of losing the order.
+    // Redelivery is safe: an order already saved is caught by its unique
+    // session id, and the invoice mirror is idempotent.
+    return new Response('Webhook handler failed', { status: 500 })
   }
 
   return new Response(JSON.stringify({ received: true }), {
@@ -47,50 +51,69 @@ Deno.serve(async (req) => {
 })
 
 /**
- * Unit prices actually charged in the checkout session, read from its line
- * items. Keyed by the product_id the checkout function puts on each product,
- * and by name for sessions created before that was added. Best-effort: on any
- * Stripe error both maps are empty and the caller falls back to retail.
+ * The products, quantities and unit prices actually charged in the checkout
+ * session, read from its line items (Checkout allows up to 100, so one page is
+ * all of them). Keyed by the product_id the checkout function puts on each
+ * product; the delivery line has none and is skipped. byName prices the lines
+ * of sessions created before product_id was added. Throws when Stripe cannot be
+ * reached, so the event is redelivered rather than saved without its lines.
  */
-async function chargedUnitPrices(sessionId: string) {
-  const byId = new Map<string, number>()
+async function chargedLines(sessionId: string) {
+  const byId = new Map<string, { quantity: number; unitCents: number }>()
   const byName = new Map<string, number>()
-  try {
-    const items = await stripe.checkout.sessions.listLineItems(sessionId, {
-      limit: 100,
-      expand: ['data.price.product'],
-    })
-    for (const li of items.data) {
-      const amount = li.price?.unit_amount
-      if (amount == null) continue
-      const product = li.price?.product
-      const productId =
-        product && typeof product === 'object' && !product.deleted
-          ? product.metadata?.product_id
-          : undefined
-      if (productId) byId.set(productId, amount)
-      if (li.description) byName.set(li.description, amount)
-    }
-  } catch (err) {
-    console.error('[stripe-webhook] line items lookup failed:', sessionId, err)
+  const items = await stripe.checkout.sessions.listLineItems(sessionId, {
+    limit: 100,
+    expand: ['data.price.product'],
+  })
+  for (const li of items.data) {
+    const unitCents = li.price?.unit_amount
+    if (unitCents == null) continue
+    if (li.description) byName.set(li.description, unitCents)
+    const product = li.price?.product
+    const productId =
+      product && typeof product === 'object' && !product.deleted
+        ? product.metadata?.product_id
+        : undefined
+    if (!productId) continue
+    const quantity = (byId.get(productId)?.quantity ?? 0) + (li.quantity ?? 0)
+    byId.set(productId, { quantity, unitCents })
   }
   return { byId, byName }
+}
+
+/**
+ * A group of metadata fields that the checkout function writes as separate
+ * `<prefix>_<field>` keys (Stripe caps each value at 500 characters). Sessions
+ * created before that change carry the group as one JSON value under `prefix`.
+ */
+function readFields(
+  metadata: Stripe.Metadata | null,
+  prefix: string,
+): Record<string, string> | null {
+  if (!metadata) return null
+  const fields: Record<string, string> = {}
+  for (const [key, value] of Object.entries(metadata)) {
+    if (key.startsWith(`${prefix}_`)) fields[key.slice(prefix.length + 1)] = value
+  }
+  if (Object.keys(fields).length) return fields
+  try { return metadata[prefix] ? JSON.parse(metadata[prefix]) : null } catch { return null }
 }
 
 async function recordOrder(session: Stripe.Checkout.Session) {
   const supabase = adminDb()
 
-  let cart: Array<{ id: string; q: number }> = []
-  try { cart = JSON.parse(session.metadata?.cart ?? '[]') } catch { /* ignore */ }
+  // The cart comes from what Stripe charged, not from metadata, so it has no
+  // size limit. Only sessions created before line items carried product_id
+  // still need the old metadata list.
+  const charged = await chargedLines(session.id)
+  let cart = [...charged.byId].map(([id, line]) => ({ id, q: line.quantity }))
+  if (!cart.length) {
+    try { cart = JSON.parse(session.metadata?.cart ?? '[]') } catch { /* ignore */ }
+  }
 
-  let billing: Record<string, string> | null = null
-  try { billing = session.metadata?.billing ? JSON.parse(session.metadata.billing) : null } catch { /* ignore */ }
-
-  let contact: Record<string, string> | null = null
-  try { contact = session.metadata?.contact ? JSON.parse(session.metadata.contact) : null } catch { /* ignore */ }
-
-  let ship: Record<string, string> | null = null
-  try { ship = session.metadata?.ship ? JSON.parse(session.metadata.ship) : null } catch { /* ignore */ }
+  const billing = readFields(session.metadata, 'billing')
+  const contact = readFields(session.metadata, 'contact')
+  const ship = readFields(session.metadata, 'ship')
 
   let amounts: Record<string, number> | null = null
   try { amounts = session.metadata?.amounts ? JSON.parse(session.metadata.amounts) : null } catch { /* ignore */ }
@@ -126,7 +149,6 @@ async function recordOrder(session: Stripe.Checkout.Session) {
     : { data: [] }
 
   const byId = new Map((products ?? []).map((p) => [p.id, p]))
-  const charged = await chargedUnitPrices(session.id)
 
   const { data: order, error } = await supabase
     .from('orders')
@@ -187,8 +209,9 @@ async function recordOrder(session: Stripe.Checkout.Session) {
         product_id: p.id,
         name: p.name,
         // The price Stripe charged (wholesale for approved business accounts).
-        // Retail is only a fallback when the line could not be read from Stripe.
-        unit_price_cents: charged.byId.get(p.id) ?? charged.byName.get(p.name) ?? p.price_cents,
+        // Retail is only a fallback for an old session whose line has no match.
+        unit_price_cents:
+          charged.byId.get(p.id)?.unitCents ?? charged.byName.get(p.name) ?? p.price_cents,
         quantity: c.q,
       }
     })

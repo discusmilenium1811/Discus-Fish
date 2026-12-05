@@ -267,6 +267,31 @@ function text(value: unknown, max = 200): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : ''
 }
 
+const BILLING_FIELDS = [
+  'company', 'vatNumber', 'registrationNumber', 'contactName', 'phone', 'email',
+  'address1', 'address2', 'city', 'state', 'postalCode', 'country',
+]
+const CONTACT_FIELDS = ['fullName', 'email', 'phone']
+
+/**
+ * Copies each non-empty field of `source` to its own metadata key
+ * `<prefix>_<field>`. Stripe caps every metadata value at 500 characters, so
+ * one JSON value per group could overflow on a long company name or address;
+ * single fields capped at 300 cannot. The webhook reads them back by prefix.
+ */
+function putFields(
+  metadata: Record<string, string>,
+  prefix: string,
+  source: unknown,
+  fields: readonly string[],
+) {
+  if (!source || typeof source !== 'object') return
+  for (const field of fields) {
+    const value = text((source as Record<string, unknown>)[field], 300)
+    if (value) metadata[`${prefix}_${field}`] = value
+  }
+}
+
 interface CouponRow {
   id: string
   code: string
@@ -429,7 +454,6 @@ Deno.serve(async (req) => {
     const taxRates = vatTaxRateId ? { tax_rates: [vatTaxRateId] } : {}
 
     const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = []
-    const canonicalCart: Array<{ id: string; q: number }> = []
     let subtotalCents = 0
     let netGrams = 0
     let currency = 'eur'
@@ -458,13 +482,13 @@ Deno.serve(async (req) => {
       currency = p.currency ?? 'eur'
       subtotalCents += unitPrice * qty
       netGrams += (p.weight_grams ?? 0) * qty
-      canonicalCart.push({ id: p.id, q: qty })
       lineItems.push({
         price_data: {
           currency,
           unit_amount: unitPrice,
-          // product_id lets the webhook record the price actually charged
-          // (wholesale or retail) on the order line.
+          // The webhook rebuilds the order lines from these line items:
+          // product_id says which product, unit_amount the price charged
+          // (wholesale or retail). There is no cart list in the session metadata.
           product_data: { name: p.name, metadata: { product_id: p.id } },
         },
         quantity: qty,
@@ -568,8 +592,10 @@ Deno.serve(async (req) => {
     const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
     const isCanonical = origin === fallbackUrl || origin === fallbackUrl.replace('://', '://www.')
     const clientUrl = isLocalhost || isCanonical ? origin : fallbackUrl
+    // Stripe limits metadata to 50 keys of at most 500 characters each. Nothing
+    // here grows with the cart, and the longest groups are split per field:
+    // 2-4 fixed keys + 12 billing + 3 contact + 9 ship = at most 28 keys.
     const metadata: Record<string, string> = {
-      cart: JSON.stringify(canonicalCart),
       amounts: JSON.stringify({
         subtotal: subtotalCents,
         shipping: shippingCents,
@@ -577,13 +603,13 @@ Deno.serve(async (req) => {
         vat: vatCents,
         total: totalCents,
       }),
+      shipMethodId: shippingResult.methodId,
     }
     if (authUserId) metadata.userId = authUserId
-    if (billing) metadata.billing = JSON.stringify(billing)
-    if (contact) metadata.contact = JSON.stringify(contact)
-    metadata.ship = JSON.stringify(destination)
-    metadata.shipMethodId = shippingResult.methodId
     if (appliedCode) metadata.coupon = appliedCode
+    putFields(metadata, 'billing', billing, BILLING_FIELDS)
+    putFields(metadata, 'contact', contact, CONTACT_FIELDS)
+    putFields(metadata, 'ship', destination, Object.keys(destination))
 
     const customerEmail: string | undefined =
       email || contact?.email || billing?.email || undefined
