@@ -67,18 +67,18 @@ export function splitShippingByVat(goods: VatLine[], shippingCents: number): Vat
 
 /**
  * VAT contained in VAT-inclusive lines after a discount, which is spread over
- * the lines by value (the way Stripe spreads an amount-off coupon).
+ * the lines by value (the way Stripe spreads an amount-off coupon). Rounded
+ * per line, as Stripe rounds each line's tax, so the cart matches the invoice
+ * to the cent.
  */
 export function includedVatCents(lines: VatLine[], discountCents: number): number {
   const gross = lines.reduce((sum, l) => sum + l.amountCents, 0)
   if (gross <= 0) return 0
   const kept = Math.max(0, gross - discountCents) / gross
-  return Math.round(
-    lines.reduce(
-      (sum, l) => sum + (l.amountCents * kept * l.vatPercent) / (100 + l.vatPercent),
-      0,
-    ),
-  )
+  return lines.reduce((sum, l) => {
+    const net = Math.round(l.amountCents * kept)
+    return sum + Math.round((net * l.vatPercent) / (100 + l.vatPercent))
+  }, 0)
 }
 
 /**
